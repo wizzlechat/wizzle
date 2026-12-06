@@ -1,6 +1,6 @@
 import { Redirect, Stack, useRouter } from 'expo-router';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Platform, ScrollView, Text as NativeText, View, useWindowDimensions, type ColorValue } from 'react-native';
+import { FlatList, Platform, ScrollView, Text as NativeText, View, useWindowDimensions, type ColorValue, type ScrollViewInstance } from 'react-native';
 import { Button, H4, Paragraph, Text, XStack, YStack, getTokenValue } from 'tamagui';
 import type { Agent } from '../src/protocol/index';
 import { useConnection, type Phase } from '../src/relay/connection';
@@ -58,7 +58,7 @@ export default function Conversations() {
   const canCreate = snapshot.capabilities?.createAgent === true;
   const canRooms = snapshot.capabilities?.rooms === true;
   const { width } = useWindowDimensions();
-  const pager = useRef<ScrollView>(null);
+  const pager = useRef<ScrollViewInstance>(null);
   const [page, setPage] = useState(0);
   const onRooms = canRooms && page === 1;
   // Stable callbacks, so a row whose data did not change keeps its render while another streams.
@@ -430,7 +430,7 @@ function Pages({
   enabled: boolean;
   page: number;
   width: number;
-  pager: React.RefObject<ScrollView | null>;
+  pager: React.RefObject<ScrollViewInstance | null>;
   onPage: (page: number) => void;
   children: React.ReactNode;
 }) {

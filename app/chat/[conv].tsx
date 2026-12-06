@@ -2,7 +2,7 @@ import { Stack, useIsFocused, useLocalSearchParams, useRouter } from 'expo-route
 import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, type ListRenderItem, type ScrollViewProps } from 'react-native';
 import { KeyboardChatScrollView, KeyboardGestureArea } from 'react-native-keyboard-controller';
-import { useSharedValue, type SharedValue } from 'react-native-reanimated';
+import Reanimated, { useAnimatedStyle, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, Spinner, Text, XStack, YStack, useTheme } from 'tamagui';
 import { useConnection } from '../../src/relay/connection';
@@ -17,6 +17,7 @@ import { Entry, type EntryRoom } from '../../src/ui/entry';
 import { faceColor } from '../../src/ui/face';
 import { Dots } from '../../src/ui/icons';
 import { KeyboardRider } from '../../src/ui/keyboard';
+import { useAnimations } from '../../src/ui/motion';
 import { TopicPrompts, type Prompt } from '../../src/ui/prompts';
 import { AvatarStrip, ContinueRow, withMention, type RoomContext } from '../../src/ui/room-chat';
 import { RoomPrompts, mentionables, roomMembers, type RoomPrompt } from '../../src/ui/rooms';
@@ -25,6 +26,7 @@ import { ThinkingRow } from '../../src/ui/thinking';
 import { chatHref, chatTitle, decodeId } from '../../src/ui/titles';
 
 const RIDER = { position: 'absolute', left: 0, right: 0, bottom: 0 } as const;
+const LIST = { flex: 1 } as const;
 
 // How long a freshly created agent may stay silent before the chat says its container may not have started.
 const STALL_MS = 5 * 60_000;
@@ -46,6 +48,12 @@ export default function Chat() {
   const created = useSelector((snapshot) => (snapshot.create?.conv === conv ? snapshot.create : null));
   const insets = useSafeAreaInsets();
   const riderHeight = useSharedValue(0);
+  // The list stays hidden behind a spinner until its first layout and inset are in, then fades in.
+  const [laidOut, setLaidOut] = useState({ rider: false, list: false });
+  const [shown, setShown] = useState(false);
+  const animated = useAnimations();
+  const opacity = useSharedValue(0);
+  const fade = useAnimatedStyle(() => ({ opacity: opacity.value }));
   const renderScroll = useCallback((props: ScrollViewProps) => <ChatScroll {...props} under={riderHeight} />, [riderHeight]);
   const [prompt, setPrompt] = useState<Prompt>(null);
   const [hushed, setHushed] = useState(false);
@@ -121,6 +129,24 @@ export default function Chat() {
     }));
     return [...state.messages, ...asked].sort((a, b) => a.at - b.at).reverse();
   }, [state.messages, state.questions, conv]);
+
+  // An empty chat waits for its first history page instead of showing empty first.
+  const waiting = state.loading && newestFirst.length === 0;
+  useEffect(() => {
+    if (shown || !laidOut.rider || !laidOut.list || waiting) return;
+    // Two frames, so the inset from the input bar's height reaches the list before it shows.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setShown(true));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [shown, laidOut.rider, laidOut.list, waiting]);
+  useEffect(() => {
+    if (shown) opacity.value = animated ? withTiming(1, { duration: 200 }) : 1;
+  }, [shown, animated, opacity]);
   const renderItem: ListRenderItem<ChatEntry> = useCallback(
     ({ item }) => <Entry entry={item} agentName={agentName} nameColor={nameColor} conv={conv} agent={agent} {...(entryRoom && { room: entryRoom })} />,
     [agentName, nameColor, conv, agent, entryRoom],
@@ -177,19 +203,27 @@ export default function Chat() {
               {waitingInSystem === 1 ? 'An approval is waiting in System.' : `${waitingInSystem} approvals are waiting in System.`}
             </Banner>
           ) : null}
-          <FlatList
-            inverted
-            data={newestFirst}
-            keyExtractor={(entry) => entry.msgId}
-            contentContainerStyle={{ paddingVertical: 8 }}
-            keyboardDismissMode="interactive"
-            renderScrollComponent={renderScroll}
-            onEndReachedThreshold={0.4}
-            onEndReached={() => store.loadOlder(conv)}
-            ListFooterComponent={state.loading ? <Spinner size="small" py="$3" /> : null}
-            ListEmptyComponent={<Empty loading={state.loading} readOnly={readOnly} />}
-            renderItem={renderItem}
-          />
+          <Reanimated.View style={[LIST, fade]}>
+            <FlatList
+              inverted
+              data={newestFirst}
+              keyExtractor={(entry) => entry.msgId}
+              contentContainerStyle={{ paddingVertical: 8 }}
+              keyboardDismissMode="interactive"
+              renderScrollComponent={renderScroll}
+              onEndReachedThreshold={0.4}
+              onEndReached={() => store.loadOlder(conv)}
+              onContentSizeChange={() => setLaidOut((done) => (done.list ? done : { ...done, list: true }))}
+              ListFooterComponent={state.loading ? <Spinner size="small" py="$3" /> : undefined}
+              ListEmptyComponent={<Empty loading={state.loading} readOnly={readOnly} />}
+              renderItem={renderItem}
+            />
+          </Reanimated.View>
+          {shown ? null : (
+            <YStack position="absolute" t={0} l={0} r={0} b={0} items="center" justify="center" pointerEvents="none">
+              <Spinner size="large" />
+            </YStack>
+          )}
           {/* Cards, activity and the input bar ride the keyboard by transform, so they track it frame for frame.
               They float over the list, which scrolls on underneath the input bar. */}
           <KeyboardRider
@@ -197,6 +231,7 @@ export default function Chat() {
             style={RIDER}
             onLayout={(event) => {
               riderHeight.value = event.nativeEvent.layout.height;
+              setLaidOut((done) => (done.rider ? done : { ...done, rider: true }));
             }}
           >
             {state.approvals.map((open) => (
