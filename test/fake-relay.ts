@@ -28,7 +28,7 @@ import {
 import type { Logger } from '../src/relay/client.ts';
 import type { Transport, TransportConn, TransportHandlers } from '../src/relay/transport.ts';
 
-type Client = { role: Role | null; handlers: TransportHandlers; open: boolean };
+type Client = { role: Role | null; handlers: TransportHandlers; open: boolean; muted?: boolean };
 
 function other(role: Role): Role {
   return role === 'wizzle' ? 'bridge' : 'wizzle';
@@ -45,6 +45,9 @@ export class FakeRelay {
   readonly pushes: Array<{ platform: string; token: string }> = [];
   wakes = 0;
   revoked = 0;
+  pings = 0;
+  // On plays a relay that answers ping; off, like an older relay, it offers no heartbeat.
+  heartbeat = false;
   readonly transport: Transport = { connect: (_url, handlers) => this.connect(handlers) };
 
   online(role: Role): boolean {
@@ -58,6 +61,12 @@ export class FakeRelay {
   drop(role: Role): void {
     const client = this.clients.get(role);
     if (client) this.disconnect(client, 1006, 'dropped');
+  }
+
+  // A socket that died without a close: nothing reaches it and nothing it sends arrives.
+  mute(role: Role): void {
+    const client = this.clients.get(role);
+    if (client) client.muted = true;
   }
 
   private connect(handlers: TransportHandlers): TransportConn {
@@ -75,18 +84,24 @@ export class FakeRelay {
 
   // Queued in order, so a message sent before a disconnect still lands before onClose.
   private deliverText(client: Client, msg: RelayControl): void {
-    if (!client.open) return;
+    if (!client.open || client.muted) return;
     const text = encodeControl(msg);
     queueMicrotask(() => client.handlers.onText(text));
   }
 
   private deliverBinary(client: Client, bytes: Uint8Array): void {
-    if (!client.open) return;
+    if (!client.open || client.muted) return;
     queueMicrotask(() => client.handlers.onBinary(bytes));
   }
 
   private onText(client: Client, text: string): void {
+    if (client.muted) return;
     const msg = decodeControl(text);
+    if (msg.t === 'ping' && client.role) {
+      this.pings += 1;
+      this.deliverText(client, { t: 'pong' });
+      return;
+    }
     // wizzle apps register push tokens, bridges ask for a push; the fake only records both.
     if (msg.t === 'push' && client.role === 'wizzle') {
       this.pushes.push({ platform: msg.platform, token: msg.token });
@@ -130,13 +145,19 @@ export class FakeRelay {
     const peer = this.clients.get(other(msg.role));
     const pending = this.buffered[msg.role];
     this.buffered[msg.role] = [];
-    this.deliverText(client, { t: 'welcome', peer: peer !== undefined, buffered: pending.length, maxFrameBytes: MAX_FRAME_BYTES });
+    this.deliverText(client, {
+      t: 'welcome',
+      peer: peer !== undefined,
+      buffered: pending.length,
+      maxFrameBytes: MAX_FRAME_BYTES,
+      ...(this.heartbeat && { heartbeat: true }),
+    });
     for (const frame of pending) this.deliverBinary(client, frame);
     if (peer) this.deliverText(peer, { t: 'peer', online: true });
   }
 
   private onBinary(client: Client, bytes: Uint8Array): void {
-    if (!client.role || !client.open) return;
+    if (!client.role || !client.open || client.muted) return;
     if (bytes.length > MAX_FRAME_BYTES) {
       this.deliverText(client, { t: 'error', code: 'frame', message: 'frame too large' });
       return;

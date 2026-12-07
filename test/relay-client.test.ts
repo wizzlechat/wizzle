@@ -200,6 +200,71 @@ test('unacked frames are resent after a reconnect and trimmed by acks', async ()
   wizzle.client.stop();
 });
 
+test('an ack reports the tag of the exact frame it names, and a frame it only passes over stays unreported', async () => {
+  const relay = new FakeRelay();
+  const pairing = newPairing();
+  const acked: string[] = [];
+  const bridge = new FakeBridge(relay, pairing);
+  await bridge.connect();
+  const wizzle = wizzleClient(relay, pairing, { onAcked: (tags) => void acked.push(...tags) });
+  wizzle.client.start();
+  await until(() => wizzle.sessions === 1);
+  await until(() => wizzle.client.pending === 0);
+  bridge.autoAck = false;
+  wizzle.client.send(encodePacket({ id: 'a', t: 'sync' }), 'first');
+  wizzle.client.send(encodePacket({ id: 'b', t: 'sync' }), 'second');
+  await until(() => bridge.frames.length >= 3);
+  const last = bridge.frames[bridge.frames.length - 1];
+  assert.ok(last);
+  bridge.ackFrame(last);
+  await until(() => wizzle.client.pending === 0);
+  assert.deepEqual(acked, ['second']);
+  wizzle.client.stop();
+});
+
+test('forget drops a queued frame by its tag', async () => {
+  const relay = new FakeRelay();
+  const pairing = newPairing();
+  const { wizzle, bridge } = await established(relay, pairing);
+  await until(() => wizzle.client.pending === 0);
+  bridge.autoAck = false;
+  wizzle.client.send(encodePacket({ id: 'a', t: 'sync' }), 'gone');
+  wizzle.client.send(encodePacket({ id: 'b', t: 'sync' }), 'kept');
+  assert.equal(wizzle.client.pending, 2);
+  wizzle.client.forget('gone');
+  assert.equal(wizzle.client.pending, 1);
+  wizzle.client.stop();
+});
+
+test('a relay that stops answering is dropped and dialed again, and a quiet socket is pinged', async () => {
+  const relay = new FakeRelay();
+  relay.heartbeat = true;
+  const pairing = newPairing();
+  const bridge = new FakeBridge(relay, pairing);
+  await bridge.connect();
+  const wizzle = wizzleClient(relay, pairing, { heartbeat: { everyMs: 20, timeoutMs: 20 } });
+  wizzle.client.start();
+  await until(() => wizzle.sessions === 1);
+  await until(() => relay.pings >= 2);
+  assert.equal(relay.connections, 2);
+  relay.mute('wizzle');
+  await until(() => relay.connections === 3 && wizzle.client.state === 'ready');
+  wizzle.client.stop();
+});
+
+test('an older relay that offers no heartbeat is never pinged, and probe does nothing there', async () => {
+  const relay = new FakeRelay();
+  const pairing = newPairing();
+  const wizzle = wizzleClient(relay, pairing, { heartbeat: { everyMs: 10, timeoutMs: 10 } });
+  wizzle.client.start();
+  await until(() => wizzle.client.state === 'ready');
+  wizzle.client.probe();
+  await sleep(50);
+  assert.equal(relay.pings, 0);
+  assert.equal(relay.connections, 1);
+  wizzle.client.stop();
+});
+
 test('wake skips the rest of a backoff wait', async () => {
   const relay = new FakeRelay();
   const pairing = newPairing();
