@@ -2,7 +2,7 @@
   "expo": {
     "name": "wizzle",
     "slug": "wizzle",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "scheme": "wizzle",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -10,7 +10,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.wizzleai.ios",
-      "buildNumber": "6",
+      "buildNumber": "7",
       "appleTeamId": "L96WZ5P5WD",
       "config": {
         "usesNonExemptEncryption": false

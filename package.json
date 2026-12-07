@@ -1,11 +1,12 @@
 {
   "name": "wizzle",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "main": "expo-router/entry",
   "dependencies": {
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@react-native-community/netinfo": "12.0.1",
     "@tamagui/config": "^2.7.7",
     "@tamagui/font-inter": "^2.7.7",
     "expo": "^58.0.0",
