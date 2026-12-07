@@ -1,14 +1,16 @@
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef } from 'react';
-import { AppState, useColorScheme } from 'react-native';
+import { AppState, useColorScheme, type ColorValue } from 'react-native';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { TamaguiProvider, useTheme } from 'tamagui';
 import { clearDelivered, startPush } from '../src/push';
-import { connection } from '../src/relay/connection';
+import { connection, useConnection } from '../src/relay/connection';
+import { watchNetwork } from '../src/relay/network';
 import { startStore, store } from '../src/store';
 import { useAppearance } from '../src/ui/appearance';
 import { useAppFonts } from '../src/ui/fonts';
+import { BridgeButton, BridgeTitle, ListActions } from '../src/ui/list-header';
 import { tamaguiConfig } from '../tamagui.config';
 
 // useColorScheme also reports null or unspecified, and treating those as light flips every screen
@@ -28,6 +30,7 @@ export default function RootLayout() {
     const stopStore = startStore();
     connection.start();
     const stopPush = startPush();
+    const stopNetwork = watchNetwork();
     // Background closes the socket so the relay pushes instead of writing to an app that is gone.
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'background') {
@@ -42,6 +45,7 @@ export default function RootLayout() {
     });
     return () => {
       sub.remove();
+      stopNetwork();
       stopPush();
       stopStore();
     };
@@ -67,6 +71,17 @@ function RootStack({ scheme }: { scheme: 'light' | 'dark' }) {
     const base = scheme === 'dark' ? DarkTheme : DefaultTheme;
     return { ...base, colors: { ...base.colors, background } };
   }, [scheme, background]);
+  // The list's header is whole from the first render; one added after mount animates into the bar.
+  const bridgeName = useConnection().pairing?.name ?? 'wizzle';
+  const listOptions = useMemo(
+    () => ({
+      title: bridgeName,
+      headerTitle: ({ children, tintColor }: { children: string; tintColor?: ColorValue }) => <BridgeTitle title={children} color={tintColor} />,
+      headerLeft: () => <BridgeButton />,
+      headerRight: () => <ListActions />,
+    }),
+    [bridgeName],
+  );
   return (
     <ThemeProvider value={navTheme}>
       <Stack
@@ -81,6 +96,7 @@ function RootStack({ scheme }: { scheme: 'light' | 'dark' }) {
           },
         }}
       >
+        <Stack.Screen name="index" options={listOptions} />
         {/* An element and an agent's profile open over whatever linked to them. */}
         <Stack.Screen name="element" options={{ presentation: 'modal' }} />
         <Stack.Screen name="profile" options={({ route }) => ({ presentation: 'modal', title: paramTitle(route.params) })} />
