@@ -72,6 +72,7 @@ const CAPABILITY_FLAGS: Record<keyof Capabilities, true> = {
   keys: true,
   rooms: true,
   updateBridge: true,
+  resend: true,
 };
 
 export const CAPABILITY_KEYS = Object.keys(CAPABILITY_FLAGS) as (keyof Capabilities)[];

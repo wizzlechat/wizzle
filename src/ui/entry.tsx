@@ -4,13 +4,14 @@ import { Animated, Easing, View } from 'react-native';
 import { Button, Text, XStack, YStack, useTheme } from 'tamagui';
 import type { Agent } from '../protocol/index.ts';
 import { store } from '../store/index.ts';
+import { waiting } from '../store/store.ts';
 import type { AgentProfile, ChatEntry } from '../store/types.ts';
 import { ResumeButton } from './agent-actions.tsx';
 import { FileView } from './attachments.tsx';
 import { QuestionCard } from './cards.tsx';
 import { ElementLink } from './element.tsx';
 import { Face } from './face.tsx';
-import { Check, Copy, Speaker, Stop } from './icons.tsx';
+import { Check, Clock, Copy, Speaker, Stop } from './icons.tsx';
 import { Markdown, type MentionStyle } from './markdown.tsx';
 import { HandoffDivider, MentionText, handoffOf } from './room-chat.tsx';
 import type { Member } from './rooms.tsx';
@@ -117,6 +118,7 @@ export const Entry = memo(function Entry({
       {mine ? (
         <XStack items="center" gap="$2" px="$2">
           {stamp}
+          {waiting(entry) ? <Sending /> : null}
         </XStack>
       ) : null}
       {entry.reactions?.length ? (
@@ -152,6 +154,15 @@ export const Entry = memo(function Entry({
     </YStack>
   );
 });
+
+function Sending() {
+  const theme = useTheme();
+  return (
+    <View accessible aria-label="Not sent yet">
+      <Clock size={12} color={theme.color10.val} />
+    </View>
+  );
+}
 
 // Copy takes the message as the agent wrote it, markdown included; the speaker reads it aloud on iOS.
 function MessageActions({ text, readKey }: { text: string; readKey: string }) {

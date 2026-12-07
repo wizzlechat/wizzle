@@ -28,6 +28,7 @@ const FEATURES: Record<keyof Capabilities, string> = {
   keys: 'Keys',
   rooms: 'Rooms',
   updateBridge: 'Update from the app',
+  resend: 'Safe resend',
 };
 const FEATURE_KEYS = Object.keys(FEATURES) as (keyof Capabilities)[];
 

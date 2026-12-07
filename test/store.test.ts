@@ -15,7 +15,7 @@ import {
 import type { FileStore } from '../src/files/types.ts';
 import { RelayClient } from '../src/relay/client.ts';
 import type { CachedConversation, CachedMeta, CachedPairing, ReadMarks, StoreCache } from '../src/store/cache.ts';
-import { WizzleStore, type StoreLink } from '../src/store/store.ts';
+import { WizzleStore, waiting, type StoreLink } from '../src/store/store.ts';
 import { attachmentFailure } from '../src/store/validate.ts';
 import { plainMessage, previewOf } from '../src/ui/plain.ts';
 import type { AgentProfile, Attachment, ChatEntry, SendFailure, StoredElement } from '../src/store/types.ts';
@@ -136,6 +136,7 @@ const CAPABILITIES: Capabilities = {
   keys: true,
   rooms: true,
   updateBridge: true,
+  resend: true,
 };
 
 type Wired = { store: WizzleStore; bridge: FakeBridge; relay: FakeRelay; client: RelayClient; stop(): void };
@@ -149,6 +150,7 @@ async function wired(fakes: Fakes = {}): Promise<Wired> {
   const bridge = new FakeBridge(relay, pairing);
   await bridge.connect();
   const listeners = new Set<(packet: DecodedPacket) => void>();
+  const ackListeners = new Set<(packetIds: string[]) => void>();
   let n = 0;
   const client = new RelayClient({
     transport: relay.transport,
@@ -162,18 +164,26 @@ async function wired(fakes: Fakes = {}): Promise<Wired> {
       const packet = decodePacket(plaintext);
       for (const listener of listeners) listener(packet);
     },
+    onAcked: (ids) => {
+      for (const listener of ackListeners) listener(ids);
+    },
     onSession: () => void link.send({ t: 'sync' }),
     reconnect: { minMs: 5, maxMs: 10 },
   });
   const link: StoreLink = {
     send: (message: WizzleMessage, body?: Uint8Array) => {
       const id = `p${(n += 1)}`;
-      return client.send(encodePacket({ id, ...message }, body)) ? id : null;
+      return client.send(encodePacket({ id, ...message }, body), id) ? id : null;
     },
     onPacket: (listener) => {
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
+    onAcked: (listener) => {
+      ackListeners.add(listener);
+      return () => void ackListeners.delete(listener);
+    },
+    forget: (packetId) => client.forget(packetId),
   };
   const store = new WizzleStore({ link, newId: () => `m${(n += 1)}`, ...fakes });
   client.start();
@@ -191,7 +201,7 @@ async function wired(fakes: Fakes = {}): Promise<Wired> {
   };
 }
 
-function catalog(bridge: FakeBridge): void {
+function catalog(bridge: FakeBridge, capabilities: Capabilities = CAPABILITIES): void {
   bridge.send({
     t: 'hello',
     protocol: 1,
@@ -199,7 +209,7 @@ function catalog(bridge: FakeBridge): void {
     runtimeVersion: '2.1.0',
     bridgeVersion: '0.1.0',
     host: '3f9c0d2e',
-    capabilities: CAPABILITIES,
+    capabilities,
   });
   bridge.send({ t: 'agents', agents: [{ id: 'agent-1', name: 'main', status: 'idle' }, { id: 'system', name: 'System', status: 'idle' }] });
   bridge.send({
@@ -296,7 +306,7 @@ test('send echoes locally at once and reaches the bridge with the same msgId', a
   w.stop();
 });
 
-test('an error with a ref marks that message failed and retry sends a fresh msgId', async () => {
+test('an error with a ref marks that message failed and retry sends it again under the same msgId', async () => {
   const w = await wired();
   catalog(w.bridge);
   const msgId = w.store.send('wizzle:system', 'hello');
@@ -307,14 +317,86 @@ test('an error with a ref marks that message failed and retry sends a fresh msgI
   assert.equal(failed?.local?.failure?.code, 'read_only');
   assert.equal(w.store.getSnapshot().notices.length, 0);
 
-  const retried = w.store.retry('wizzle:system', msgId as string);
-  assert.notEqual(retried, msgId);
+  w.store.retry('wizzle:system', msgId as string);
   const again = await w.bridge.nextOf('send');
-  assert.equal(again.header['msgId'], retried);
+  assert.equal(again.header['msgId'], msgId);
   const messages = w.store.peek('wizzle:system').messages;
   assert.equal(messages.length, 1);
   assert.equal(messages[0]?.local?.failure, undefined);
   w.stop();
+});
+
+test('a send waits until the bridge acks its own frame', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.bridge.autoAck = false;
+  w.store.send(CONV, 'hello');
+  await w.bridge.nextOf('send');
+  assert.equal(waiting(w.store.peek(CONV).messages[0] as ChatEntry), true);
+  w.bridge.ack();
+  await until(() => w.store.peek(CONV).messages[0]?.local?.acked === true);
+  w.stop();
+});
+
+test('a new hello sends again, under the same msgId, a message the bridge never acked', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.bridge.autoAck = false;
+  const msgId = w.store.send(CONV, 'are you there') as string;
+  await w.bridge.nextOf('send');
+  w.bridge.autoAck = true;
+  catalog(w.bridge);
+  const again = await w.bridge.nextOf('send');
+  assert.equal(again.header['msgId'], msgId);
+  await until(() => w.store.peek(CONV).messages[0]?.local?.acked === true);
+  assert.equal(w.store.peek(CONV).messages.length, 1);
+  w.stop();
+});
+
+test('a bridge that cannot drop repeats never gets a send that may have left again', async () => {
+  const w = await wired();
+  catalog(w.bridge, { ...CAPABILITIES, resend: false });
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.bridge.autoAck = false;
+  const first = w.store.send(CONV, 'once') as string;
+  await w.bridge.nextOf('send');
+  catalog(w.bridge, { ...CAPABILITIES, resend: false });
+  await until(() => w.bridge.received.some((p) => p.header.t === 'templates'));
+  const second = w.store.send(CONV, 'next') as string;
+  const next = await w.bridge.nextOf('send');
+  assert.equal(next.header['msgId'], second);
+  assert.notEqual(second, first);
+  w.stop();
+});
+
+test('a send made without a session waits, and goes out at the next hello', async () => {
+  let open = false;
+  let n = 0;
+  const sent: WizzleMessage[] = [];
+  let deliver: (packet: DecodedPacket) => void = () => undefined;
+  const store = new WizzleStore({
+    link: {
+      send: (message) => (open ? `p${sent.push(message)}` : null),
+      onPacket: (listener) => {
+        deliver = listener;
+        return () => undefined;
+      },
+      onAcked: () => () => undefined,
+      forget: () => undefined,
+    },
+    newId: () => `m${(n += 1)}`,
+  });
+  const msgId = store.send(CONV, 'early') as string;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(waiting(store.peek(CONV).messages[0] as ChatEntry), true);
+  open = true;
+  const hello = { t: 'hello', id: 'h', protocol: 1, runtime: 'nanoclaw', bridgeVersion: '0.1.0', host: 'x', capabilities: CAPABILITIES };
+  deliver({ header: hello, body: new Uint8Array(0) } as unknown as DecodedPacket);
+  await until(() => sent.some((m) => m.t === 'send'));
+  assert.equal((sent.find((m) => m.t === 'send') as { msgId?: string }).msgId, msgId);
+  store.destroy();
 });
 
 test('discard removes a failed message', async () => {
@@ -338,19 +420,62 @@ test('an error with no ref becomes a dismissible notice', async () => {
   w.stop();
 });
 
-test('an error for a history request notices that conversation and stops the spinner', async () => {
+test('an error for a history request stops the spinner and retry asks for that page again', async () => {
   const w = await wired();
   catalog(w.bridge);
   await until(() => w.store.getSnapshot().capabilities !== null);
   w.store.open(CONV);
   const asked = await w.bridge.nextOf('history');
   assert.equal(w.store.peek(CONV).loading, true);
-  w.bridge.send({ t: 'error', ref: asked.header.id, code: 'unknown_conv', message: 'No such conversation' });
-  await until(() => w.store.peek(CONV).notices.length === 1);
+  w.bridge.send({ t: 'error', ref: asked.header.id, code: 'failed', message: 'The bridge could not complete that request.' });
+  await until(() => w.store.peek(CONV).loadFailed);
   assert.equal(w.store.peek(CONV).loading, false);
-  assert.equal(w.store.getSnapshot().notices.length, 0);
-  w.store.dismiss(w.store.peek(CONV).notices[0]?.id as string, CONV);
   assert.equal(w.store.peek(CONV).notices.length, 0);
+  assert.equal(w.store.getSnapshot().notices.length, 0);
+
+  w.store.retryHistory(CONV);
+  const again = await w.bridge.nextOf('history');
+  assert.equal(again.header['before'], undefined);
+  assert.equal(w.store.peek(CONV).loading, true);
+  assert.equal(w.store.peek(CONV).loadFailed, false);
+  w.bridge.send({ t: 'history', conv: CONV, messages: [message('h1', 1000, 'hi')], hasMore: false });
+  await until(() => w.store.peek(CONV).loading === false);
+  assert.equal(w.store.peek(CONV).messages.length, 1);
+  assert.equal(w.store.peek(CONV).loadFailed, false);
+  w.stop();
+});
+
+test('a first page that failed is asked for again after a new hello', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.store.open(CONV);
+  const asked = await w.bridge.nextOf('history');
+  w.bridge.send({ t: 'error', ref: asked.header.id, code: 'failed', message: 'The bridge could not complete that request.' });
+  await until(() => w.store.peek(CONV).loadFailed);
+
+  catalog(w.bridge);
+  const again = await w.bridge.nextOf('history');
+  assert.equal(again.header['before'], undefined);
+  assert.equal(w.store.peek(CONV).loading, true);
+  w.stop();
+});
+
+test('an older page that fails is asked for again from the same place', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.store.open(CONV);
+  await w.bridge.nextOf('history');
+  w.bridge.send({ t: 'history', conv: CONV, messages: [message('h2', 2000, 'older'), message('h3', 3000, 'newer')], hasMore: true });
+  await until(() => w.store.peek(CONV).messages.length === 2);
+  w.store.loadOlder(CONV);
+  const older = await w.bridge.nextOf('history');
+  w.bridge.send({ t: 'error', ref: older.header.id, code: 'failed', message: 'The bridge could not complete that request.' });
+  await until(() => w.store.peek(CONV).loadFailed);
+  w.store.retryHistory(CONV);
+  const again = await w.bridge.nextOf('history');
+  assert.equal(again.header['before'], 'h2');
   w.stop();
 });
 
@@ -414,6 +539,40 @@ test('history is not requested when the bridge says it has none', async () => {
   w.store.open(CONV);
   assert.equal(w.store.peek(CONV).requested, false);
   assert.equal(w.store.peek(CONV).loading, false);
+  w.stop();
+});
+
+test('a first history page still loading is asked for again after a new hello', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.store.open(CONV);
+  const lost = await w.bridge.nextOf('history');
+  assert.equal(w.store.peek(CONV).loading, true);
+
+  catalog(w.bridge);
+  await until(() => w.bridge.received.some((p) => p.header.t === 'history'));
+  const again = await w.bridge.nextOf('history');
+  assert.notEqual(again.header.id, lost.header.id);
+  assert.equal(again.header['before'], undefined);
+  w.bridge.send({ t: 'history', conv: CONV, messages: [message('h1', 1000, 'hi')], hasMore: false });
+  await until(() => w.store.peek(CONV).loading === false);
+  assert.equal(w.store.peek(CONV).messages.length, 1);
+  w.stop();
+});
+
+test('a new hello does not ask again for a history page already answered', async () => {
+  const w = await wired();
+  catalog(w.bridge);
+  await until(() => w.store.getSnapshot().capabilities !== null);
+  w.store.open(CONV);
+  await w.bridge.nextOf('history');
+  w.bridge.send({ t: 'history', conv: CONV, messages: [message('h1', 1000, 'hi')], hasMore: false });
+  await until(() => w.store.peek(CONV).loading === false);
+
+  catalog(w.bridge);
+  await until(() => w.bridge.received.some((p) => p.header.t === 'templates'));
+  assert.equal(w.bridge.received.some((p) => p.header.t === 'history'), false);
   w.stop();
 });
 
@@ -956,7 +1115,7 @@ test('a system message becomes a system row and history keeps one beside a local
 });
 
 test('a create while the link cannot send fails at once and blocks nothing', () => {
-  const store = new WizzleStore({ link: { send: () => null, onPacket: () => () => undefined }, newId: () => 'm1' });
+  const store = new WizzleStore({ link: { send: () => null, onPacket: () => () => undefined, onAcked: () => () => undefined, forget: () => undefined }, newId: () => 'm1' });
   const first = store.createAgent({ name: 'Scout' });
   assert.equal(first?.state, 'failed');
   assert.equal(first?.error?.code, 'offline');
@@ -1062,9 +1221,9 @@ function cachedEntry(msgId: string, at: number, text: string, extra: Partial<Cha
   return { conv: CONV, msgId, role: 'agent', text, format: 'markdown', at, kind: 'text', ...extra };
 }
 
-function cachedCatalog(cache: FakeCache): void {
+function cachedCatalog(cache: FakeCache, capabilities: Capabilities = CAPABILITIES): void {
   cache.saveMeta(PAIRING, {
-    hello: { t: 'hello', protocol: 1, runtime: 'nanoclaw', bridgeVersion: '0.1.0', host: '3f9c0d2e', capabilities: CAPABILITIES },
+    hello: { t: 'hello', protocol: 1, runtime: 'nanoclaw', bridgeVersion: '0.1.0', host: '3f9c0d2e', capabilities },
     agents: [{ id: 'agent-1', name: 'main', status: 'idle' }],
     catalog: [{ id: CONV, agentId: 'agent-1', title: 'main', lastAt: 1000 }],
   });
@@ -1116,9 +1275,9 @@ test('hydrate drops an echo row an older bridge cached as wizzle message', async
   w.stop();
 });
 
-test('hydrate marks an unconfirmed send failed and history with its msgId clears that', async () => {
+test('with a bridge that cannot drop repeats, hydrate marks an unconfirmed send failed and history with its msgId clears that', async () => {
   const cache = new FakeCache();
-  cachedCatalog(cache);
+  cachedCatalog(cache, { ...CAPABILITIES, resend: false });
   cache.saveConversation(PAIRING, CONV, {
     messages: [
       cachedEntry('m-sent', 1000, 'did this land', { role: 'user', format: 'text', local: { packetId: 'p9' } }),
@@ -1139,6 +1298,24 @@ test('hydrate marks an unconfirmed send failed and history with its msgId clears
   await until(() => w.store.peek(CONV).messages[0]?.local === undefined);
   assert.equal(w.store.peek(CONV).messages.length, 2);
   assert.equal(w.store.peek(CONV).messages[1]?.local?.failure?.code, 'paused');
+  w.stop();
+});
+
+test('with a bridge that drops repeats, a send cached unacked keeps waiting and goes out again at the next hello', async () => {
+  const cache = new FakeCache();
+  cachedCatalog(cache);
+  cache.saveConversation(PAIRING, CONV, {
+    messages: [cachedEntry('m-sent', 1000, 'did this land', { role: 'user', format: 'text', local: { packetId: 'p9' } })],
+    questions: [],
+    approvals: [],
+  });
+  const w = await wired({ cache });
+  w.store.hydrate(PAIRING);
+  assert.equal(waiting(w.store.peek(CONV).messages[0] as ChatEntry), true);
+  catalog(w.bridge);
+  const again = await w.bridge.nextOf('send');
+  assert.equal(again.header['msgId'], 'm-sent');
+  await until(() => w.store.peek(CONV).messages[0]?.local?.acked === true);
   w.stop();
 });
 
@@ -1369,7 +1546,7 @@ test('too many files, a file over the cap, or a message over the total are refus
   w.stop();
 });
 
-test('a refused upload fails the echo and retry sends the files again under a fresh msgId', async () => {
+test('a refused upload fails the echo and retry sends the files again under the same msgId', async () => {
   const files = new FakeFiles();
   const w = await wired({ files });
   w.store.hydrate(PAIRING);
@@ -1382,12 +1559,11 @@ test('a refused upload fails the echo and retry sends the files again under a fr
   await until(() => w.store.peek(CONV).messages[0]?.local?.failure !== undefined);
   assert.equal(w.store.peek(CONV).messages[0]?.local?.failure?.code, 'too_large');
 
-  const retried = w.store.retry(CONV, msgId) as string;
-  assert.notEqual(retried, msgId);
+  w.store.retry(CONV, msgId);
   const again = await w.bridge.nextOf('upload');
   assert.deepEqual(Array.from(again.body), [7, 7, 7]);
   const sent = await w.bridge.nextOf('send');
-  assert.equal(sent.header['msgId'], retried);
+  assert.equal(sent.header['msgId'], msgId);
   assert.deepEqual(sent.header['attachments'], [again.header['uploadId']]);
   const messages = w.store.peek(CONV).messages;
   assert.equal(messages.length, 1);
@@ -1395,7 +1571,7 @@ test('a refused upload fails the echo and retry sends the files again under a fr
   assert.ok(files.saved.has(a.uri));
 
   // Discarding is what lets the file go.
-  w.store.discard(CONV, retried);
+  w.store.discard(CONV, msgId);
   assert.equal(files.saved.has(a.uri), false);
   w.stop();
 });

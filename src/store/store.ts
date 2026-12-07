@@ -75,6 +75,10 @@ const MAX_PENDING = 128;
 export type StoreLink = {
   send(message: WizzleMessage, body?: Uint8Array): string | null;
   onPacket(listener: PacketListener): () => void;
+  // Packet ids the bridge has received.
+  onAcked(listener: (packetIds: string[]) => void): () => void;
+  // Drops a queued packet that is being sent again under a new id.
+  forget(packetId: string): void;
 };
 
 // `pairing` names the pairing whose cache the store loads on first use; without it the store starts empty.
@@ -172,6 +176,7 @@ function emptyConversation(): ConversationState {
     hasMore: false,
     loading: false,
     requested: false,
+    loadFailed: false,
   };
 }
 
@@ -185,9 +190,14 @@ function expired(expiresAt: number | undefined, now: number): boolean {
 // An older bridge sent a runtime's echo copy of an agent message as wizzle's own; those cached rows go on load.
 const ECHO_MARK = ':echo:';
 
-// A send the app was closed on may or may not have reached the bridge, so it shows as failed until history says.
+// Sent by wizzle and neither acked nor refused by the bridge yet.
+export function waiting(entry: ChatEntry): boolean {
+  return entry.role === 'user' && entry.local !== undefined && entry.local.acked !== true && entry.local.failure === undefined;
+}
+
+// A bridge that cannot drop a repeat leaves a send the app was closed on unknown, so it shows as failed.
 function unconfirmed(entry: ChatEntry): ChatEntry {
-  if (!entry.local || entry.local.failure) return entry;
+  if (!waiting(entry)) return entry;
   return { ...entry, local: { packetId: null, failure: UNCONFIRMED } };
 }
 
@@ -231,6 +241,7 @@ export class WizzleStore {
   private readonly cache: StoreCache | null;
   private readonly files: FileStore | null;
   private readonly historyBefore = new Map<string, string | undefined>();
+  private readonly detachAcks: () => void;
   private readonly elements = new Map<string, StoredElement>();
   private elementList: StoredElement[] = [];
   private readonly readMarks = new Map<string, number>();
@@ -246,6 +257,8 @@ export class WizzleStore {
   // Sends wait their turn here, so a message never overtakes one still reading its files.
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
+  // msgIds on their way into the relay client, which a resend leaves alone.
+  private readonly dispatching = new Set<string>();
   private pairingId: string | null = null;
   dropped = 0;
 
@@ -258,6 +271,7 @@ export class WizzleStore {
     this.pairingOf = opts.pairing ?? null;
     this.latestOf = opts.latest ?? null;
     this.detach = opts.link.onPacket((packet) => this.receive(packet));
+    this.detachAcks = opts.link.onAcked((packetIds) => this.acked(packetIds));
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -288,7 +302,7 @@ export class WizzleStore {
     return this.hello?.capabilities ?? null;
   }
 
-  // Echoes the message locally at once: the bridge only answers on failure.
+  // Echoes the message at once; it waits until the bridge acks its frame or refuses it.
   send(conv: string, text: string, attachments: Attachment[] = []): string | null {
     const body = text.trim();
     if (body.length === 0 && attachments.length === 0) return null;
@@ -305,33 +319,23 @@ export class WizzleStore {
       ...(attachments.length > 0 && { attachments }),
       local: { packetId: null },
     });
-    // Plain text with nothing ahead of it goes out on this tick; dispatch only awaits when it reads files.
-    if (attachments.length === 0 && this.queued === 0) {
-      void this.dispatch(conv, msgId, body, []);
-      return msgId;
-    }
-    this.queued += 1;
-    // A send that throws is marked failed here, so the chain stays usable for the ones behind it.
-    this.chain = this.chain
-      .then(() => this.dispatch(conv, msgId, body, attachments))
-      .catch(() => this.fail(conv, msgId, { code: 'send_failed', message: 'The message could not be sent.' }))
-      .finally(() => void (this.queued -= 1));
+    this.enqueue(conv, msgId, body, attachments);
     return msgId;
   }
 
-  // Retry drops the failed echo and sends a fresh msgId, which the bridge treats as a new message.
-  retry(conv: string, msgId: string): string | null {
+  // Retry keeps the msgId and the row's place, so a bridge that already took the message drops the repeat.
+  retry(conv: string, msgId: string): void {
     const entry = this.conversation(conv).messages.find((m) => m.msgId === msgId);
-    if (!entry?.local) return null;
-    this.discard(conv, msgId, true);
-    return this.send(conv, entry.text, entry.attachments ?? []);
+    if (!entry?.local?.failure) return;
+    this.edit(conv, msgId, { local: { packetId: null } });
+    this.enqueue(conv, msgId, entry.text, entry.attachments ?? []);
   }
 
-  discard(conv: string, msgId: string, keepFiles = false): void {
+  discard(conv: string, msgId: string): void {
     const state = this.conversation(conv);
     const entry = state.messages.find((m) => m.msgId === msgId);
     if (!entry) return;
-    if (!keepFiles) for (const file of entry.attachments ?? []) this.files?.remove(file.uri);
+    for (const file of entry.attachments ?? []) this.files?.remove(file.uri);
     this.patch(conv, { messages: state.messages.filter((m) => m.msgId !== msgId) });
   }
 
@@ -381,7 +385,8 @@ export class WizzleStore {
       const approvals = data.approvals.filter((open) => !expired(open.approval.expiresAt, now));
       for (const open of questions) this.promptHome.set(open.question.questionId, conv);
       for (const open of approvals) this.promptHome.set(open.approval.approvalId, conv);
-      const messages = data.messages.filter((entry) => !entry.msgId.includes(ECHO_MARK)).map(unconfirmed);
+      const kept = data.messages.filter((entry) => !entry.msgId.includes(ECHO_MARK));
+      const messages = this.hello?.capabilities.resend ? kept : kept.map(unconfirmed);
       this.convs.set(conv, { ...emptyConversation(), messages, questions, approvals });
     }
     this.changed();
@@ -653,6 +658,13 @@ export class WizzleStore {
     this.requestHistory(conv, oldest?.msgId);
   }
 
+  // Asks again for the page whose request failed.
+  retryHistory(conv: string): void {
+    const state = this.conversation(conv);
+    if (!state.loadFailed || state.loading) return;
+    this.requestHistory(conv, this.historyBefore.get(conv));
+  }
+
   dismiss(id: string, conv?: string): void {
     this.load();
     if (conv === undefined) {
@@ -702,6 +714,7 @@ export class WizzleStore {
 
   destroy(): void {
     this.detach();
+    this.detachAcks();
     this.listeners.clear();
   }
 
@@ -729,10 +742,28 @@ export class WizzleStore {
     if (!packetId) return;
     this.track(packetId, { t: 'history', conv });
     this.historyBefore.set(conv, before);
-    this.patch(conv, { loading: true, requested: true });
+    this.patch(conv, { loading: true, requested: true, loadFailed: false });
+  }
+
+  // Sends wait their turn, so a message never overtakes one still reading its files.
+  // Plain text with nothing ahead of it goes out on this tick; dispatch only awaits when it reads files.
+  private enqueue(conv: string, msgId: string, text: string, attachments: Attachment[]): void {
+    this.dispatching.add(msgId);
+    // A send that throws is marked failed here, so the chain stays usable for the ones behind it.
+    const run = () =>
+      this.dispatch(conv, msgId, text, attachments)
+        .catch(() => this.fail(conv, msgId, { code: 'send_failed', message: 'The message could not be sent.' }))
+        .finally(() => void this.dispatching.delete(msgId));
+    if (attachments.length === 0 && this.queued === 0) {
+      void run();
+      return;
+    }
+    this.queued += 1;
+    this.chain = this.chain.then(run).finally(() => void (this.queued -= 1));
   }
 
   // Uploads go out one by one ahead of the send that names them; the first step that fails marks the echo.
+  // Without a session nothing leaves, and the echo waits for the next hello.
   private async dispatch(conv: string, msgId: string, text: string, attachments: Attachment[]): Promise<void> {
     const uploads: string[] = [];
     for (const file of attachments) {
@@ -740,23 +771,43 @@ export class WizzleStore {
       if (!this.conversation(conv).messages.some((m) => m.msgId === msgId)) return;
       if (!bytes) return this.fail(conv, msgId, { code: 'file_missing', message: `${file.name} is no longer in wizzle.` });
       const uploadId = this.newId();
-      const packetId = this.trySend({ t: 'upload', uploadId, file: { name: file.name, mime: file.mime, size: bytes.length } }, bytes);
-      if (!packetId) return this.fail(conv, msgId, OFFLINE);
+      const packetId = this.link.send({ t: 'upload', uploadId, file: { name: file.name, mime: file.mime, size: bytes.length } }, bytes);
+      if (!packetId) return;
       this.track(packetId, { t: 'upload', conv, msgId });
       uploads.push(uploadId);
     }
-    const packetId = this.trySend({ t: 'send', conv, msgId, text, ...(uploads.length > 0 && { attachments: uploads }) });
-    if (!packetId) return this.fail(conv, msgId, OFFLINE);
+    const packetId = this.link.send({ t: 'send', conv, msgId, text, ...(uploads.length > 0 && { attachments: uploads }) });
+    if (!packetId) return;
     this.track(packetId, { t: 'send', conv, msgId });
     this.edit(conv, msgId, { local: { packetId } });
   }
 
-  // The relay client throws on a frame over its limit, which counts as not sent.
-  private trySend(message: WizzleMessage, body?: Uint8Array): string | null {
-    try {
-      return this.link.send(message, body);
-    } catch {
-      return null;
+  // The bridge got the send's frame, so the echo stops waiting; a refusal can still follow and mark it.
+  private acked(packetIds: string[]): void {
+    for (const packetId of packetIds) {
+      const pending = this.sent.get(packetId);
+      if (pending?.t !== 'send' || !pending.conv || !pending.msgId) continue;
+      const entry = this.convs.get(pending.conv)?.messages.find((m) => m.msgId === pending.msgId);
+      if (entry?.local && waiting(entry)) this.edit(pending.conv, pending.msgId, { local: { ...entry.local, acked: true } });
+    }
+  }
+
+  // Each new session sends again, oldest first, what the bridge has not acked. One that may have left
+  // goes again only to a bridge that drops repeats; its old frames leave the outbox.
+  private resendWaiting(): void {
+    const repeats = this.hello?.capabilities.resend === true;
+    const again: ChatEntry[] = [];
+    for (const state of this.convs.values()) {
+      for (const entry of state.messages) {
+        if (!waiting(entry) || this.dispatching.has(entry.msgId)) continue;
+        if (entry.local?.packetId !== null && !repeats) continue;
+        again.push(entry);
+      }
+    }
+    again.sort((a, b) => a.at - b.at);
+    for (const entry of again) {
+      for (const [packetId, pending] of this.sent) if (pending.msgId === entry.msgId) this.link.forget(packetId);
+      this.enqueue(entry.conv, entry.msgId, entry.text, entry.attachments ?? []);
     }
   }
 
@@ -932,6 +983,11 @@ export class WizzleStore {
         for (const [id, state] of this.convs) {
           if (state.activity || state.activities.length > 0) this.convs.set(id, { ...state, activity: null, activities: [] });
         }
+        // A first page still loading or failed may have lost its reply, so ask again.
+        for (const [id, state] of this.convs) {
+          if ((state.loading || state.loadFailed) && this.historyBefore.get(id) === undefined) this.requestHistory(id);
+        }
+        this.resendWaiting();
         this.templatesRequested = false;
         this.loadTemplates();
         this.persistMeta();
@@ -1224,7 +1280,7 @@ export class WizzleStore {
         const added = this.merge(conv, messages);
         // A bridge that ignores `before` resends the same page, so an older page with nothing new ends paging.
         const paged = this.historyBefore.get(conv) !== undefined;
-        this.patch(conv, { loading: false, requested: true, hasMore: h['hasMore'] === true && (added > 0 || !paged) });
+        this.patch(conv, { loading: false, requested: true, loadFailed: false, hasMore: h['hasMore'] === true && (added > 0 || !paged) });
         return;
       }
       case 'rooms': {
@@ -1375,7 +1431,11 @@ export class WizzleStore {
           const failed = this.edit(pending.conv, pending.msgId, { local: { packetId: ref, failure: { code, message } } });
           if (failed) return;
         }
-        if (pending?.conv && pending.t === 'history') this.patch(pending.conv, { loading: false });
+        // The chat shows its own retry instead of a notice.
+        if (pending?.conv && pending.t === 'history') {
+          this.patch(pending.conv, { loading: false, loadFailed: true });
+          return;
+        }
         // A key or task screen shows its own listing failure.
         if (pending?.t === 'secrets' || pending?.t === 'agent_secrets') {
           this.keysError = { code, message };
