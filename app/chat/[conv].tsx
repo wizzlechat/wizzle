@@ -1,4 +1,5 @@
 import { Stack, useIsFocused, useLocalSearchParams, useRouter } from 'expo-router';
+import { useHeaderHeight } from 'expo-router/react-navigation';
 import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, type ListRenderItem, type ScrollViewProps } from 'react-native';
 import { KeyboardChatScrollView, KeyboardGestureArea } from 'react-native-keyboard-controller';
@@ -37,6 +38,8 @@ export default function Chat() {
   // One id per chat: a chat closing on top of another drops only its own keyboard registration.
   const composerId = `composer:${conv}`;
   const conn = useConnection();
+  // Offline the agent's last activity is stale, so its row waits for the bridge.
+  const live = conn.phase === 'connected';
   const router = useRouter();
   const row = useRow(conv);
   const capabilities = useCapabilities();
@@ -47,6 +50,7 @@ export default function Chat() {
   // Only the agent wizzle just made: nothing else here knows when a container was asked to start.
   const created = useSelector((snapshot) => (snapshot.create?.conv === conv ? snapshot.create : null));
   const insets = useSafeAreaInsets();
+  const headerHeight = useHeaderHeight();
   const riderHeight = useSharedValue(0);
   // The list stays hidden behind a spinner until its first layout and inset are in, then fades in.
   const [laidOut, setLaidOut] = useState({ rider: false, list: false });
@@ -132,6 +136,8 @@ export default function Chat() {
 
   // An empty chat waits for its first history page instead of showing empty first.
   const waiting = state.loading && newestFirst.length === 0;
+  const failedEmpty = state.loadFailed && newestFirst.length === 0;
+  const retry = () => store.retryHistory(conv);
   useEffect(() => {
     if (shown || !laidOut.rider || !laidOut.list || waiting) return;
     // Two frames, so the inset from the input bar's height reaches the list before it shows.
@@ -214,16 +220,27 @@ export default function Chat() {
               onEndReachedThreshold={0.4}
               onEndReached={() => store.loadOlder(conv)}
               onContentSizeChange={() => setLaidOut((done) => (done.list ? done : { ...done, list: true }))}
-              ListFooterComponent={state.loading ? <Spinner size="small" py="$3" /> : undefined}
-              ListEmptyComponent={<Empty loading={state.loading} readOnly={readOnly} />}
+              ListFooterComponent={
+                state.loading && !waiting ? (
+                  <Spinner size="small" py="$3" />
+                ) : state.loadFailed && !failedEmpty ? (
+                  <LoadFailed onRetry={retry} />
+                ) : undefined
+              }
+              ListEmptyComponent={failedEmpty ? undefined : <Empty loading={state.loading} readOnly={readOnly} />}
               renderItem={renderItem}
             />
           </Reanimated.View>
-          {shown ? null : (
-            <YStack position="absolute" t={0} l={0} r={0} b={0} items="center" justify="center" pointerEvents="none">
-              <Spinner size="large" />
+          {/* Padding by the header's height centers these on the screen rather than on the area below the header. */}
+          {!shown || waiting ? (
+            <YStack position="absolute" t={0} l={0} r={0} b={0} pb={headerHeight} items="center" justify="center" pointerEvents="none">
+              <Spinner size="small" />
             </YStack>
-          )}
+          ) : failedEmpty ? (
+            <YStack position="absolute" t={0} l={0} r={0} b={0} pb={headerHeight} items="center" justify="center" pointerEvents="box-none">
+              <LoadFailed onRetry={retry} />
+            </YStack>
+          ) : null}
           {/* Cards, activity and the input bar ride the keyboard by transform, so they track it frame for frame.
               They float over the list, which scrolls on underneath the input bar. */}
           <KeyboardRider
@@ -243,13 +260,13 @@ export default function Chat() {
               members.map((member) => (
                 <ThinkingRow
                   key={member.id}
-                  activity={room.activities.find((one) => one.speaker === member.id) ?? null}
+                  activity={live ? (room.activities.find((one) => one.speaker === member.id) ?? null) : null}
                   seed={member.id}
                   look={member.look}
                 />
               ))
             ) : (
-              <ThinkingRow activity={state.activity} seed={seed} look={look} />
+              <ThinkingRow activity={live ? state.activity : null} seed={seed} look={look} />
             )}
             {readOnly ? (
               <XStack px="$4" py="$3" bg="$background" borderTopWidth={1} borderColor="$borderColor">
@@ -330,6 +347,17 @@ const ChatScroll = forwardRef<React.ComponentRef<typeof KeyboardChatScrollView>,
     );
   },
 );
+
+function LoadFailed({ onRetry }: { onRetry: () => void }) {
+  return (
+    <YStack items="center" gap="$3" py="$3">
+      <Text color="$color11">Couldn't load messages.</Text>
+      <Button size="$3" onPress={onRetry}>
+        Retry
+      </Button>
+    </YStack>
+  );
+}
 
 function Empty({ loading, readOnly }: { loading: boolean; readOnly: boolean }) {
   if (loading) return null;
