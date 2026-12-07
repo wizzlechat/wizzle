@@ -38,7 +38,7 @@ export const deviceFiles: FileStore = {
   async save(pairingId, conv, msgId, name, bytes) {
     try {
       const ref = `${folder(pairingId, conv)}/${fileName(msgId, name)}`;
-      at(ref).write(bytes);
+      await at(ref).write(bytes);
       return ref;
     } catch (error) {
       console.warn('wizzle: could not save file', error);
@@ -52,7 +52,7 @@ export const deviceFiles: FileStore = {
       if (target.exists) target.delete();
       const source = new File(sourceUri);
       // Written, not copied: a copy keeps the source's weaker protection. One past the limit is only copied, then refused.
-      if ((source.size ?? 0) <= MAX_FILE_BYTES) target.write(await source.bytes());
+      if ((source.size ?? 0) <= MAX_FILE_BYTES) await target.write(await source.bytes());
       else source.copy(target);
       return { uri: ref, size: target.size ?? 0 };
     } catch (error) {

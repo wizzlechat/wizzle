@@ -34,6 +34,7 @@ export type ConnectionSnapshot = {
 };
 
 export type PacketListener = (packet: DecodedPacket) => void;
+export type AckListener = (packetIds: string[]) => void;
 
 const log: Logger = {
   info: (msg, data) => console.info(msg, data ?? ''),
@@ -53,6 +54,7 @@ class Connection {
   private snapshot: ConnectionSnapshot | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly packetListeners = new Set<PacketListener>();
+  private readonly ackListeners = new Set<AckListener>();
 
   readonly getSnapshot = (): ConnectionSnapshot => {
     this.load();
@@ -70,6 +72,16 @@ class Connection {
     return () => void this.packetListeners.delete(listener);
   }
 
+  // Packet ids the bridge has received.
+  onAcked(listener: AckListener): () => void {
+    this.ackListeners.add(listener);
+    return () => void this.ackListeners.delete(listener);
+  }
+
+  forget(packetId: string): void {
+    this.client?.forget(packetId);
+  }
+
   start(): void {
     this.load();
     const pairing = this.pairing;
@@ -78,6 +90,13 @@ class Connection {
 
   wake(): void {
     this.client?.wake();
+  }
+
+  // A new network path: a reconnect waiting out its backoff goes now, and an open socket is checked.
+  networkChanged(offline: boolean): void {
+    if (offline) return;
+    this.client?.wake();
+    this.client?.probe();
   }
 
   // In the background the socket closes so the relay sees wizzle offline and pushes instead of forwarding.
@@ -174,7 +193,7 @@ class Connection {
   send(message: WizzleMessage, body?: Uint8Array): string | null {
     if (!this.client) return null;
     const id = newId();
-    return this.client.send(encodePacket({ id, ...message }, body)) ? id : null;
+    return this.client.send(encodePacket({ id, ...message }, body), id) ? id : null;
   }
 
   private get pairing(): Pairing | null {
@@ -234,6 +253,9 @@ class Connection {
       persist: (state) => saveSessionState(pairing.pairingId, state),
       log,
       onPacket: (plaintext) => this.receive(plaintext),
+      onAcked: (ids) => {
+        for (const listener of this.ackListeners) listener(ids);
+      },
       onChange: () => this.changed(),
       onSession: () => {
         this.confirm(pairing.pairingId);

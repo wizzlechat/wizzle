@@ -1,8 +1,9 @@
 import { Stack, useIsFocused, useLocalSearchParams, useRouter } from 'expo-router';
+import { useHeaderHeight } from 'expo-router/react-navigation';
 import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, type ListRenderItem, type ScrollViewProps } from 'react-native';
 import { KeyboardChatScrollView, KeyboardGestureArea } from 'react-native-keyboard-controller';
-import { useSharedValue, type SharedValue } from 'react-native-reanimated';
+import Reanimated, { useAnimatedStyle, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button, Spinner, Text, XStack, YStack, useTheme } from 'tamagui';
 import { useConnection } from '../../src/relay/connection';
@@ -17,6 +18,7 @@ import { Entry, type EntryRoom } from '../../src/ui/entry';
 import { faceColor } from '../../src/ui/face';
 import { Dots } from '../../src/ui/icons';
 import { KeyboardRider } from '../../src/ui/keyboard';
+import { useAnimations } from '../../src/ui/motion';
 import { TopicPrompts, type Prompt } from '../../src/ui/prompts';
 import { AvatarStrip, ContinueRow, withMention, type RoomContext } from '../../src/ui/room-chat';
 import { RoomPrompts, mentionables, roomMembers, type RoomPrompt } from '../../src/ui/rooms';
@@ -25,6 +27,7 @@ import { ThinkingRow } from '../../src/ui/thinking';
 import { chatHref, chatTitle, decodeId } from '../../src/ui/titles';
 
 const RIDER = { position: 'absolute', left: 0, right: 0, bottom: 0 } as const;
+const LIST = { flex: 1 } as const;
 
 // How long a freshly created agent may stay silent before the chat says its container may not have started.
 const STALL_MS = 5 * 60_000;
@@ -35,6 +38,8 @@ export default function Chat() {
   // One id per chat: a chat closing on top of another drops only its own keyboard registration.
   const composerId = `composer:${conv}`;
   const conn = useConnection();
+  // Offline the agent's last activity is stale, so its row waits for the bridge.
+  const live = conn.phase === 'connected';
   const router = useRouter();
   const row = useRow(conv);
   const capabilities = useCapabilities();
@@ -45,7 +50,14 @@ export default function Chat() {
   // Only the agent wizzle just made: nothing else here knows when a container was asked to start.
   const created = useSelector((snapshot) => (snapshot.create?.conv === conv ? snapshot.create : null));
   const insets = useSafeAreaInsets();
+  const headerHeight = useHeaderHeight();
   const riderHeight = useSharedValue(0);
+  // The list stays hidden behind a spinner until its first layout and inset are in, then fades in.
+  const [laidOut, setLaidOut] = useState({ rider: false, list: false });
+  const [shown, setShown] = useState(false);
+  const animated = useAnimations();
+  const opacity = useSharedValue(0);
+  const fade = useAnimatedStyle(() => ({ opacity: opacity.value }));
   const renderScroll = useCallback((props: ScrollViewProps) => <ChatScroll {...props} under={riderHeight} />, [riderHeight]);
   const [prompt, setPrompt] = useState<Prompt>(null);
   const [hushed, setHushed] = useState(false);
@@ -121,6 +133,26 @@ export default function Chat() {
     }));
     return [...state.messages, ...asked].sort((a, b) => a.at - b.at).reverse();
   }, [state.messages, state.questions, conv]);
+
+  // An empty chat waits for its first history page instead of showing empty first.
+  const waiting = state.loading && newestFirst.length === 0;
+  const failedEmpty = state.loadFailed && newestFirst.length === 0;
+  const retry = () => store.retryHistory(conv);
+  useEffect(() => {
+    if (shown || !laidOut.rider || !laidOut.list || waiting) return;
+    // Two frames, so the inset from the input bar's height reaches the list before it shows.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setShown(true));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [shown, laidOut.rider, laidOut.list, waiting]);
+  useEffect(() => {
+    if (shown) opacity.value = animated ? withTiming(1, { duration: 200 }) : 1;
+  }, [shown, animated, opacity]);
   const renderItem: ListRenderItem<ChatEntry> = useCallback(
     ({ item }) => <Entry entry={item} agentName={agentName} nameColor={nameColor} conv={conv} agent={agent} {...(entryRoom && { room: entryRoom })} />,
     [agentName, nameColor, conv, agent, entryRoom],
@@ -177,19 +209,38 @@ export default function Chat() {
               {waitingInSystem === 1 ? 'An approval is waiting in System.' : `${waitingInSystem} approvals are waiting in System.`}
             </Banner>
           ) : null}
-          <FlatList
-            inverted
-            data={newestFirst}
-            keyExtractor={(entry) => entry.msgId}
-            contentContainerStyle={{ paddingVertical: 8 }}
-            keyboardDismissMode="interactive"
-            renderScrollComponent={renderScroll}
-            onEndReachedThreshold={0.4}
-            onEndReached={() => store.loadOlder(conv)}
-            ListFooterComponent={state.loading ? <Spinner size="small" py="$3" /> : null}
-            ListEmptyComponent={<Empty loading={state.loading} readOnly={readOnly} />}
-            renderItem={renderItem}
-          />
+          <Reanimated.View style={[LIST, fade]}>
+            <FlatList
+              inverted
+              data={newestFirst}
+              keyExtractor={(entry) => entry.msgId}
+              contentContainerStyle={{ paddingVertical: 8 }}
+              keyboardDismissMode="interactive"
+              renderScrollComponent={renderScroll}
+              onEndReachedThreshold={0.4}
+              onEndReached={() => store.loadOlder(conv)}
+              onContentSizeChange={() => setLaidOut((done) => (done.list ? done : { ...done, list: true }))}
+              ListFooterComponent={
+                state.loading && !waiting ? (
+                  <Spinner size="small" py="$3" />
+                ) : state.loadFailed && !failedEmpty ? (
+                  <LoadFailed onRetry={retry} />
+                ) : undefined
+              }
+              ListEmptyComponent={failedEmpty ? undefined : <Empty loading={state.loading} readOnly={readOnly} />}
+              renderItem={renderItem}
+            />
+          </Reanimated.View>
+          {/* Padding by the header's height centers these on the screen rather than on the area below the header. */}
+          {!shown || waiting ? (
+            <YStack position="absolute" t={0} l={0} r={0} b={0} pb={headerHeight} items="center" justify="center" pointerEvents="none">
+              <Spinner size="small" />
+            </YStack>
+          ) : failedEmpty ? (
+            <YStack position="absolute" t={0} l={0} r={0} b={0} pb={headerHeight} items="center" justify="center" pointerEvents="box-none">
+              <LoadFailed onRetry={retry} />
+            </YStack>
+          ) : null}
           {/* Cards, activity and the input bar ride the keyboard by transform, so they track it frame for frame.
               They float over the list, which scrolls on underneath the input bar. */}
           <KeyboardRider
@@ -197,6 +248,7 @@ export default function Chat() {
             style={RIDER}
             onLayout={(event) => {
               riderHeight.value = event.nativeEvent.layout.height;
+              setLaidOut((done) => (done.rider ? done : { ...done, rider: true }));
             }}
           >
             {state.approvals.map((open) => (
@@ -208,13 +260,13 @@ export default function Chat() {
               members.map((member) => (
                 <ThinkingRow
                   key={member.id}
-                  activity={room.activities.find((one) => one.speaker === member.id) ?? null}
+                  activity={live ? (room.activities.find((one) => one.speaker === member.id) ?? null) : null}
                   seed={member.id}
                   look={member.look}
                 />
               ))
             ) : (
-              <ThinkingRow activity={state.activity} seed={seed} look={look} />
+              <ThinkingRow activity={live ? state.activity : null} seed={seed} look={look} />
             )}
             {readOnly ? (
               <XStack px="$4" py="$3" bg="$background" borderTopWidth={1} borderColor="$borderColor">
@@ -295,6 +347,17 @@ const ChatScroll = forwardRef<React.ComponentRef<typeof KeyboardChatScrollView>,
     );
   },
 );
+
+function LoadFailed({ onRetry }: { onRetry: () => void }) {
+  return (
+    <YStack items="center" gap="$3" py="$3">
+      <Text color="$color11">Couldn't load messages.</Text>
+      <Button size="$3" onPress={onRetry}>
+        Retry
+      </Button>
+    </YStack>
+  );
+}
 
 function Empty({ loading, readOnly }: { loading: boolean; readOnly: boolean }) {
   if (loading) return null;

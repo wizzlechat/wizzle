@@ -1,6 +1,6 @@
-import { Redirect, Stack, useRouter } from 'expo-router';
+import { Redirect, useRouter } from 'expo-router';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Platform, ScrollView, Text as NativeText, View, useWindowDimensions, type ColorValue } from 'react-native';
+import { FlatList, ScrollView, View, useWindowDimensions, type ScrollViewInstance } from 'react-native';
 import { Button, H4, Paragraph, Text, XStack, YStack, getTokenValue } from 'tamagui';
 import type { Agent } from '../src/protocol/index';
 import { useConnection, type Phase } from '../src/relay/connection';
@@ -10,11 +10,12 @@ import { AgentMenu, AgentPrompts, type AgentPrompt } from '../src/ui/agent-actio
 import { Banner } from '../src/ui/banner';
 import { Pill } from '../src/ui/controls';
 import { Face, useAsleep } from '../src/ui/face';
-import { Cards, Check, Dots, Gear, Pencil, Plug, Plus, Trash } from '../src/ui/icons';
+import { Check, Dots, Pencil, Plus, Trash } from '../src/ui/icons';
 import { Badge, LINE, ListCard, ListRow } from '../src/ui/list';
+import { setListPage, useListPage } from '../src/ui/list-header';
 import { previewOf } from '../src/ui/plain';
 import { RoomListRow, RoomPrompts, type RoomPrompt } from '../src/ui/rooms';
-import { ConnectionBanner, PhaseDot, ThinkingDot, activityLabel } from '../src/ui/status';
+import { ConnectionBanner, ThinkingDot, activityLabel } from '../src/ui/status';
 import { chatHref, profileHref } from '../src/ui/titles';
 import { DeleteTopic, Menu, RenameTopic, TitlePrompt } from '../src/ui/topics';
 import { shortTime } from '../src/ui/time';
@@ -55,12 +56,10 @@ export default function Conversations() {
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const items = useMemo(() => flatten(snapshot.agentGroups), [snapshot.agentGroups]);
   const canTopic = snapshot.capabilities?.topics === true;
-  const canCreate = snapshot.capabilities?.createAgent === true;
   const canRooms = snapshot.capabilities?.rooms === true;
   const { width } = useWindowDimensions();
-  const pager = useRef<ScrollView>(null);
-  const [page, setPage] = useState(0);
-  const onRooms = canRooms && page === 1;
+  const pager = useRef<ScrollViewInstance>(null);
+  const page = useListPage();
   // Stable callbacks, so a row whose data did not change keeps its render while another streams.
   const openChat = useCallback((conv: string) => router.push(chatHref(conv)), [router]);
   const openProfile = useCallback((agentId: string) => router.push(profileHref(agentId)), [router]);
@@ -77,31 +76,8 @@ export default function Conversations() {
 
   const manageable = (row: ConversationRow): boolean => (row.topic ? canTopic : row.agent !== null);
 
-  const bridgeButton = (
-    <Button size="$3" circular chromeless scaleIcon={1.3} aria-label="Switch bridge" icon={<Plug />} onPress={() => router.push('/installs')} />
-  );
-  const actions = (
-    <XStack items="center">
-      <Button size="$3" circular chromeless scaleIcon={1.3} aria-label="Elements" icon={<Cards />} onPress={() => router.push('/elements')} />
-      {onRooms ? (
-        <Button size="$3" circular chromeless scaleIcon={1.3} aria-label="New room" icon={<Plus size={22} />} onPress={() => router.push('/create-room')} />
-      ) : canCreate ? (
-        <Button size="$3" circular chromeless scaleIcon={1.3} aria-label="New agent" icon={<Plus size={22} />} onPress={() => router.push('/create-agent')} />
-      ) : null}
-      <Button size="$3" circular chromeless scaleIcon={1.3} aria-label="Settings" icon={<Gear />} onPress={() => router.push('/settings')} />
-    </XStack>
-  );
-
   return (
     <>
-      <Stack.Screen
-        options={{
-          title: conn.pairing.name ?? 'wizzle',
-          headerTitle: ({ children, tintColor }) => <BridgeTitle title={children} color={tintColor} phase={conn.phase} />,
-          headerLeft: () => bridgeButton,
-          headerRight: () => actions,
-        }}
-      />
       <YStack flex={1}>
         <ConnectionBanner phase={conn.phase} error={conn.error} />
         {snapshot.notices.map((notice) => (
@@ -109,7 +85,7 @@ export default function Conversations() {
             {notice.message}
           </Banner>
         ))}
-        <Pages enabled={canRooms} page={page} width={width} pager={pager} onPage={setPage}>
+        <Pages enabled={canRooms} page={page} width={width} pager={pager} onPage={setListPage}>
           <FlatList
             data={items}
             keyExtractor={(item) => item.key}
@@ -230,21 +206,6 @@ export default function Conversations() {
         ) : null}
       </YStack>
     </>
-  );
-}
-
-// The native header's own title type, with the dot slot mirrored on the right so the name stays centered.
-const TITLE_STYLE = Platform.select({ ios: { fontSize: 17, fontWeight: '600' as const }, default: { fontSize: 20, fontWeight: '500' as const } });
-
-function BridgeTitle({ title, color, phase }: { title: string; color?: ColorValue; phase: Phase }) {
-  return (
-    <XStack items="center" gap="$2">
-      <PhaseDot phase={phase} />
-      <NativeText numberOfLines={1} style={[TITLE_STYLE, { color }]}>
-        {title}
-      </NativeText>
-      <YStack width={8} />
-    </XStack>
   );
 }
 
@@ -430,7 +391,7 @@ function Pages({
   enabled: boolean;
   page: number;
   width: number;
-  pager: React.RefObject<ScrollView | null>;
+  pager: React.RefObject<ScrollViewInstance | null>;
   onPage: (page: number) => void;
   children: React.ReactNode;
 }) {

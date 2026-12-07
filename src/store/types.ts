@@ -23,8 +23,8 @@ export type EntryKind = 'text' | 'card' | 'file' | 'question';
 
 export type SendFailure = { code: string; message: string };
 
-// Present on messages wizzle created, so the UI can mark and retry them.
-export type LocalSend = { packetId: string | null; failure?: SendFailure };
+// Present on messages wizzle created, so the UI can mark and retry them; acked once the bridge got the frame.
+export type LocalSend = { packetId: string | null; acked?: boolean; failure?: SendFailure };
 
 // A file the bridge sent; uri is set once its bytes are saved, as the file store's own reference.
 export type ReceivedFile = FileMeta & { uri?: string };
@@ -80,6 +80,8 @@ export type ConversationState = {
   hasMore: boolean;
   loading: boolean;
   requested: boolean;
+  // The last history request came back with an error; the chat offers a retry.
+  loadFailed: boolean;
 };
 
 export type EyeStyle = 'pill' | 'dot' | 'wide' | 'visor';

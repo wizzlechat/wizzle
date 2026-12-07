@@ -30,20 +30,25 @@ export type RelayClientOptions = {
   persist(state: SessionState): void;
   log: Logger;
   onPacket(plaintext: Uint8Array): void;
+  // The tags of frames the bridge acknowledged by their own epoch and seq.
+  onAcked?(tags: string[]): void;
   onChange?(): void;
   onSession?(): void;
   onFatal?(code: string, message: string): void;
   reconnect?: { minMs: number; maxMs: number };
+  heartbeat?: { everyMs: number; timeoutMs: number };
 };
 
 export type RelayClientState = 'stopped' | 'connecting' | 'open' | 'ready';
 
-type Pending = { epoch: Uint8Array; seq: bigint; bytes: Uint8Array };
+type Pending = { epoch: Uint8Array; seq: bigint; bytes: Uint8Array; tag?: string };
 
 const MAX_OUTBOX_FRAMES = 256;
 const MAX_OUTBOX_BYTES = 64 * 1024 * 1024;
 // Received frames only move the replay window, so their state reaches disk this much later, in one write.
 const PERSIST_DELAY_MS = 1000;
+// A quiet socket is pinged this often, and one that answers nothing in the timeout is dead.
+const HEARTBEAT = { everyMs: 25_000, timeoutMs: 10_000 };
 
 // Wizzle side of one pairing: hello, reconnects, handshakes, sealing, and resend until acked.
 export class RelayClient {
@@ -51,6 +56,9 @@ export class RelayClient {
   private conn: TransportConn | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private beatTimer: ReturnType<typeof setTimeout> | null = null;
+  private deadline: ReturnType<typeof setTimeout> | null = null;
+  private heartbeats = false;
   private attempts = 0;
   private outbox: Pending[] = [];
   private outboxBytes = 0;
@@ -91,6 +99,7 @@ export class RelayClient {
     this.handshaking = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.quiet();
     const conn = this.conn;
     this.conn = null;
     conn?.close();
@@ -128,20 +137,34 @@ export class RelayClient {
     this.connect();
   }
 
-  // Seals and queues a packet. Returns false while no epoch exists yet.
-  send(plaintext: Uint8Array): boolean {
+  // Pings the relay now, for when the network changed under an open socket.
+  probe(): void {
+    if (this.state !== 'ready' || !this.heartbeats || this.deadline) return;
+    this.conn?.sendText(encodeControl({ t: 'ping' }));
+    const { timeoutMs } = this.opts.heartbeat ?? HEARTBEAT;
+    this.deadline = setTimeout(() => this.lost(), timeoutMs);
+  }
+
+  // Seals and queues a packet; the tag comes back through onAcked. Returns false while no epoch exists yet.
+  send(plaintext: Uint8Array, tag?: string): boolean {
     const session = this.opts.session;
     if (!session.ready) return false;
     const bytes = session.seal(plaintext);
     if (bytes.length > MAX_FRAME_BYTES) throw new Error('frame exceeds relay limit');
     this.persistNow();
-    this.enqueue(bytes);
+    this.enqueue(bytes, tag);
     return true;
   }
 
-  private enqueue(bytes: Uint8Array): void {
+  // Drops a queued frame that is being sent again in a new one.
+  forget(tag: string): void {
+    this.outbox = this.outbox.filter((pending) => pending.tag !== tag);
+    this.outboxBytes = this.outbox.reduce((sum, pending) => sum + pending.bytes.length, 0);
+  }
+
+  private enqueue(bytes: Uint8Array, tag?: string): void {
     const frame = decodeFrame(bytes);
-    this.outbox.push({ epoch: frame.epoch, seq: frame.seq, bytes });
+    this.outbox.push({ epoch: frame.epoch, seq: frame.seq, bytes, ...(tag !== undefined && { tag }) });
     this.outboxBytes += bytes.length;
     while (this.outbox.length > MAX_OUTBOX_FRAMES || this.outboxBytes > MAX_OUTBOX_BYTES) {
       const dropped = this.outbox.shift();
@@ -175,16 +198,21 @@ export class RelayClient {
         this.opts.onChange?.();
       },
       onText: (text) => {
-        if (this.conn === conn) this.handleControl(text);
+        if (this.conn !== conn) return;
+        this.heard();
+        this.handleControl(text);
       },
       onBinary: (bytes) => {
-        if (this.conn === conn) this.handleFrame(bytes);
+        if (this.conn !== conn) return;
+        this.heard();
+        this.handleFrame(bytes);
       },
       onClose: (code, reason) => {
         if (this.conn !== conn) return;
         this.conn = null;
         this.peerOnline = false;
         this.handshaking = false;
+        this.quiet();
         if (this.state === 'stopped') return;
         if (this.authRetry) {
           this.authRetry = false;
@@ -199,8 +227,42 @@ export class RelayClient {
     this.conn = conn;
   }
 
+  // Anything from the relay proves the socket alive, so the next ping waits a full interval again.
+  private heard(): void {
+    if (this.deadline) clearTimeout(this.deadline);
+    this.deadline = null;
+    if (this.beatTimer) clearTimeout(this.beatTimer);
+    this.beatTimer = null;
+    if (!this.heartbeats) return;
+    const { everyMs } = this.opts.heartbeat ?? HEARTBEAT;
+    this.beatTimer = setTimeout(() => {
+      this.beatTimer = null;
+      this.probe();
+    }, everyMs);
+  }
+
+  private quiet(): void {
+    if (this.beatTimer) clearTimeout(this.beatTimer);
+    if (this.deadline) clearTimeout(this.deadline);
+    this.beatTimer = null;
+    this.deadline = null;
+    this.heartbeats = false;
+  }
+
+  // The OS can take minutes to report a dead socket, so a missed pong drops it and dials again now.
+  private lost(): void {
+    const conn = this.conn;
+    this.conn = null;
+    this.peerOnline = false;
+    this.handshaking = false;
+    this.quiet();
+    conn?.close();
+    this.opts.log.warn('wizzle: relay stopped answering, reconnecting');
+    this.scheduleReconnect();
+  }
+
   private scheduleReconnect(): void {
-    const { minMs, maxMs } = this.opts.reconnect ?? { minMs: 1000, maxMs: 30_000 };
+    const { minMs, maxMs } = this.opts.reconnect ?? { minMs: 1000, maxMs: 5000 };
     const base = Math.min(maxMs, minMs * 2 ** Math.min(this.attempts, 10));
     const delay = Math.round(base * (0.5 + Math.random() * 0.5));
     this.attempts += 1;
@@ -236,6 +298,8 @@ export class RelayClient {
         this.state = 'ready';
         this.attempts = 0;
         this.peerOnline = msg.peer;
+        this.heartbeats = msg.heartbeat === true;
+        this.heard();
         this.opts.log.info('wizzle: relay ready', { peer: msg.peer, buffered: msg.buffered });
         this.sendPushToken();
         this.resendOutbox();
@@ -293,7 +357,10 @@ export class RelayClient {
       return;
     }
     if (frame.type === FRAME_ACK) {
+      // Only the exact frame counts as received; one the ack passes over may never have arrived.
+      const tags = this.outbox.filter((p) => p.tag !== undefined && p.seq === frame.seq && equal(p.epoch, frame.epoch)).map((p) => p.tag as string);
       this.trimOutbox(frame.epoch, frame.seq);
+      if (tags.length > 0) this.opts.onAcked?.(tags);
       return;
     }
     if (frame.type !== FRAME_DATA) return;
